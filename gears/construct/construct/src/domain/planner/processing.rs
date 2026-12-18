@@ -249,7 +249,7 @@ pub enum Managed {
 
 /// A plan ready to write, or why there is none.
 enum Prepared {
-    Write(Plan),
+    Write(Box<Plan>),
     Nothing(NothingStored),
 }
 
@@ -258,6 +258,9 @@ enum Run {
     /// Stored, nothing to store, or dropped by a stage that sent its own drop event.
     Done,
     Conflict,
+    /// A plan that only names held facts again lost a write conflict; it is written again on a new read, without
+    /// the model.
+    RestateConflict(Box<Plan>),
 }
 
 impl Processing {
@@ -309,13 +312,45 @@ impl Processing {
             .for_tenant(record.tenant_id)
             .await
             .map_err(|_| Failure::NoContext)?;
+        let mut restating: Option<Box<Plan>> = None;
         for _ in 0..=self.max_reruns {
-            match self.run(&ctx, &scope, record, subject_id).await? {
+            let run = match restating.take() {
+                Some(plan) => self.restate_again(&ctx, record, plan).await?,
+                None => self.run(&ctx, &scope, record, subject_id).await?,
+            };
+            match run {
                 Run::Done => return Ok(()),
                 Run::Conflict => {}
+                Run::RestateConflict(plan) => restating = Some(plan),
             }
         }
         Err(Failure::RerunLimit)
+    }
+
+    /// Writes `plan`, which only names held facts again, on a new read of the profile: only the facts it named
+    /// that are still there, and nothing when none is.
+    async fn restate_again(
+        &self,
+        ctx: &SecurityContext,
+        record: &ReceivedRecord,
+        mut plan: Box<Plan>,
+    ) -> Result<Run, Failure> {
+        let profile = self
+            .ports
+            .profiles
+            .read(ctx, record.tenant_id, plan.subject_id)
+            .await
+            .map_err(|_| Failure::ProfileRead)?;
+        plan.profile_version = profile.version;
+        plan.restated
+            .retain(|key| profile.facts.iter().any(|fact| &fact.node_key == key));
+        if plan.stores_nothing() {
+            return Ok(Run::Done);
+        }
+        match self.write(ctx, &plan).await.map_err(|_| Failure::Write)? {
+            Written::Stored => Ok(Run::Done),
+            Written::Conflict => Ok(Run::RestateConflict(plan)),
+        }
     }
 
     async fn run(
@@ -338,7 +373,7 @@ impl Processing {
         if record.envelope.type_id == ENRICHMENT_FACT_CANDIDATE_TYPE {
             keep_additions(&mut plan, record);
         }
-        if plan.steps.is_empty() {
+        if plan.stores_nothing() {
             return Ok(Run::Done);
         }
         self.skip_under_review(scope, &mut plan, &owners)
@@ -352,7 +387,7 @@ impl Processing {
                 );
                 Failure::ReviewRead
             })?;
-        if plan.steps.is_empty() {
+        if plan.stores_nothing() {
             return Ok(Run::Done);
         }
         let Checked::Verdicts(verdicts) = self.checks.run(&plan).await else {
@@ -385,7 +420,7 @@ impl Processing {
             AdmissionOutcome::Admitted(admitted) => admitted.plan,
             AdmissionOutcome::Dropped(_) => return Ok(Run::Done),
         };
-        if admitted.steps.is_empty() {
+        if admitted.stores_nothing() {
             return Ok(Run::Done);
         }
         match self
@@ -394,6 +429,9 @@ impl Processing {
             .map_err(|_| Failure::Write)?
         {
             Written::Stored => Ok(Run::Done),
+            Written::Conflict if admitted.steps.is_empty() => {
+                Ok(Run::RestateConflict(Box::new(admitted)))
+            }
             Written::Conflict => Ok(Run::Conflict),
         }
     }
@@ -424,7 +462,7 @@ impl Processing {
                 return Ok(nothing_stored(message, NothingStored::Timeout));
             };
             let plan = match prepared? {
-                Prepared::Write(plan) => plan,
+                Prepared::Write(plan) => *plan,
                 Prepared::Nothing(nothing) => return Ok(nothing_stored(message, nothing)),
             };
             match self
@@ -485,7 +523,7 @@ impl Processing {
         if admitted.steps.is_empty() {
             return Ok(Prepared::Nothing(NothingStored::NoChange));
         }
-        Ok(Prepared::Write(admitted))
+        Ok(Prepared::Write(Box::new(admitted)))
     }
 }
 
@@ -530,7 +568,8 @@ impl Processing {
 
     /// Drops every step of `plan` that would change or remove a fact under an
     /// open review request, remove a node that owns one (a removal takes what
-    /// the node owns with it), or add a property to it. The planner still sees
+    /// the node owns with it), or add a property to it, and every such fact
+    /// from the nodes its record names again. The planner still sees
     /// the fact, so the model does not add it again. `construct` is
     /// Construct's own scope in the plan's tenant.
     ///
@@ -579,6 +618,8 @@ impl Processing {
             };
             own && !below
         });
+        // Adding a record to a node under review changes it too.
+        plan.restated.retain(|key| !under_review.contains(key));
         let dropped = planned - plan.steps.len();
         if dropped > 0 {
             tracing::info!(
